@@ -43,7 +43,7 @@
 // CONFIG6H
 #pragma config WRTC = OFF       // Configuration Register Write Protection bit (Configuration registers (300000-3000FFh) are not write-protected)
 #pragma config WRTB = OFF       // Boot Block Write Protection bit (Boot block (000000-0007FFh) is not write-protected)
-#pragma config WRTD = OFF       // Data EEPROM Write Protection bit (Data EEPROM is not code-protected)
+#pragma config WRTD = OFF       // Data EEPROM Write Protection bit (Data EEPROM is not write-protected)
 // CONFIG7L
 #pragma config EBTR0 = OFF      // Table Read Protection bit (Block 0 (000800-001FFFh) is not protected from table reads executed in other blocks)
 #pragma config EBTR1 = OFF      // Table Read Protection bit (Block 1 (002000-003FFFh) is not protected from table reads executed in other blocks)
@@ -473,19 +473,19 @@ void check_pots(void) {
 
     abcd = 0U;
 
-    if (abs((int)prev_adc_pot4 - (int)adc_pot4) > 30) {
+    if (abs((int32_t)prev_adc_pot4 - (int32_t)adc_pot4) > 30) {
         a = 1U;
     }
 
-    if (abs((int)prev_adc_pot3 - (int)adc_pot3) > 30) {
+    if (abs((int32_t)prev_adc_pot3 - (int32_t)adc_pot3) > 30) {
         b = 1U;
     }
 
-    if (abs((int)prev_adc_pot2 - (int)adc_pot2) > 30) {
+    if (abs((int32_t)prev_adc_pot2 - (int32_t)adc_pot2) > 30) {
         c = 1U;
     }
 
-    if (abs((int)prev_adc_pot1 - (int)adc_pot1) > 30) {
+    if (abs((int32_t)prev_adc_pot1 - (int32_t)adc_pot1) > 30) {
         d = 1U;
     }
 
@@ -533,8 +533,8 @@ void init_timer0(void) {
     T0CONbits.PSA    = 0;     // Assign prescaler to Timer0
     T0CONbits.T0PS   = 0b111; // 1:256 prescaler TMR0L increments only once every 256 instruction cycles
                               // 20 MHz / 4 = 5 MHz, 1/5MHz = 0.2 us, so TMR0L increments every 51.2 us
-                              // 51.2 us X 8 = 409.6 us
-                              // 409.6 X 20 = 8.192 ms
+                              // 51.2 us X 256 = 13.107 ms
+                              // 13.107 X 4 = 52.428 ms  so we should check every 4 overflows
 
     TMR0L = 0b00000000;       // starts at zero  
     INTCONbits.TMR0IF = 0;   // Clear overflow flag
@@ -553,233 +553,350 @@ void __interrupt() isr(void) {
     }
 }
 
-#define POT_CHANGE_DELTA 20 // minimum ADC change over Timer2 gap to set MovingPots bit
-#define STREAK_GOAL_SR3 4 // streak steps needed for bonus points
-#define STREAK_BONUS_POINTS 3 // bonus points awarded on streak completion
+#define MAX_SEQ_LEN 64U // maximum number of steps stored in the sequence
+#define POT_CHANGE_THRESHOLD 200 // minimum ADC change needed to count as a pot move
 
-uint8_t MovingPots = 0b0000; // 0bABCD bits set to 1 when corresponding pot changes over Timer2 gap
-uint16_t score = 0U; // current player score
-int streak_count = 0; // consecutive completed steps on SR3
+uint8_t sequence[MAX_SEQ_LEN]; // array holding generated sequence step numbers
+uint8_t seq_len = 0U; // current length of the active sequence
+volatile uint8_t tmr0_ovf_flag = 0U; // flag set when Timer0 overflows
+uint16_t puntaje = 0U; // player score incremented on each valid input
+int streak = 0; // consecutive valid rounds tracked for SR3
 
-void init_timer2(void) { // configure Timer2 to create sampling gap for pot movement detection
-    T2CON = 0b01001111; // postscaler 1:10, Timer2 ON, prescaler 1:16
-    PR2 = 249U; // period register for periodic Timer2 overflow
-    TMR2 = 0U; // start Timer2 count at zero
-    PIR1bits.TMR2IF = 0; // clear Timer2 overflow flag
+uint16_t map_step_to_leds(uint8_t step) { // convert a random step (1..16) exclusively to a 16-bit LED mask
+    if (step == 1U) return 1U; // map step 1 to bit 0 mask
+    if (step == 2U) return 2U; // map step 2 to bit 1 mask
+    if (step == 3U) return 4U; // map step 3 to bit 2 mask
+    if (step == 4U) return 8U; // map step 4 to bit 3 mask
+    if (step == 5U) return 16U; // map step 5 to bit 4 mask
+    if (step == 6U) return 32U; // map step 6 to bit 5 mask
+    if (step == 7U) return 256U; // map step 7 to bit 8 mask
+    if (step == 8U) return 512U; // map step 8 to bit 9 mask
+    if (step == 9U) return 1024U; // map step 9 to bit 10 mask
+    if (step == 10U) return 2048U; // map step 10 to bit 11 mask
+    if (step == 11U) return 4096U; // map step 11 to bit 12 mask
+    if (step == 12U) return 8192U; // map step 12 to bit 13 mask
+    if (step == 13U) return 0b0001000000000000U; // map step 13 to 16-bit mask
+    if (step == 14U) return 0b0010000000000000U; // map step 14 to 16-bit mask
+    if (step == 15U) return 0b0100000000000000U; // map step 15 to 16-bit mask
+    if (step == 16U) return 0b1000000000000000U; // map step 16 to 16-bit mask
+    return 0U; // return zero mask for any unmapped step
 }
 
-void update_moving_pots(void) { // update MovingPots = 0bABCD using Timer2 as time gap
-    if (PIR1bits.TMR2IF) { // check if Timer2 gap period elapsed
-        PIR1bits.TMR2IF = 0; // clear Timer2 overflow flag for next gap
-
-        uint8_t a = 0U; // bit A (pot 4)
-        uint8_t b = 0U; // bit B (pot 3)
-        uint8_t c = 0U; // bit C (pot 2)
-        uint8_t d = 0U; // bit D (pot 1)
-
-        if (abs((int)adc_pot4 - (int)prev_adc_pot4) > POT_CHANGE_DELTA) a = 1U; // detect pot 4 change over Timer2 gap
-        if (abs((int)adc_pot3 - (int)prev_adc_pot3) > POT_CHANGE_DELTA) b = 1U; // detect pot 3 change over Timer2 gap
-        if (abs((int)adc_pot2 - (int)prev_adc_pot2) > POT_CHANGE_DELTA) c = 1U; // detect pot 2 change over Timer2 gap
-        if (abs((int)adc_pot1 - (int)prev_adc_pot1) > POT_CHANGE_DELTA) d = 1U; // detect pot 1 change over Timer2 gap
-
-        MovingPots = (uint8_t)((a << 3) | (b << 2) | (c << 1) | d); // pack bits into 0bABCD
-
-        prev_adc_pot1 = adc_pot1; // store current pot 1 reading as previous for next Timer2 gap
-        prev_adc_pot2 = adc_pot2; // store current pot 2 reading as previous for next Timer2 gap
-        prev_adc_pot3 = adc_pot3; // store current pot 3 reading as previous for next Timer2 gap
-        prev_adc_pot4 = adc_pot4; // store current pot 4 reading as previous for next Timer2 gap
-    }
-}
-
-int generate_random_number(void) { // generate random number in 1..16 using Timer0
-    unsigned int seed = (unsigned int)TMR0L; // use Timer0 counter as seed
-    srand(seed); // seed pseudo-random generator
-    return (rand() % 16) + 1; // return number from 1 to 16
-}
-
-void lcd_print_uint16(uint16_t val) { // print unsigned 16-bit integer to LCD
-    char buf[6]; // digit buffer for up to 5 digits plus null
-    uint8_t idx = 0U; // current digit index
-
-    if (val == 0U) { // handle zero value
-        Lcd_DataWrite('0'); // print zero character
-        return; // return immediately
-    }
-
-    while (val > 0U && idx < 5U) { // extract digits from right to left
-        buf[idx] = (char)('0' + (val % 10U)); // convert digit to ASCII
-        val /= 10U; // remove least-significant digit
-        idx++; // advance buffer index
-    }
-
-    while (idx > 0U) { // print digits from left to right
-        idx--; // step back in buffer
-        Lcd_DataWrite((unsigned char)buf[idx]); // send ASCII character to LCD
+uint8_t is_pot_step(uint8_t num) { // check whether step number corresponds to a potentiometer
+    if (num == 16U) return 1U; // step 16 corresponds to pot 4
+    if (num == 15U) return 1U; // step 15 corresponds to pot 3
+    if (num == 8U)  return 1U; // step 8 corresponds to pot 2
+    if (num == 7U)  return 1U; // step 7 corresponds to pot 1
+    else{ // non-potentiometer step
+        return 0U; // return 0 for button/other steps
     }
 }
 
-uint16_t get_button_mask(uint8_t btn_num) { // map button 1..12 to SR1/SR2 bitmask
-    if (btn_num == 1U) return 1U; // button 1 LED bit
-    if (btn_num == 2U) return 2U; // button 2 LED bit
-    if (btn_num == 3U) return 4U; // button 3 LED bit
-    if (btn_num == 4U) return 8U; // button 4 LED bit
-    if (btn_num == 5U) return 16U; // button 5 LED bit
-    if (btn_num == 6U) return 32U; // button 6 LED bit
-    if (btn_num == 7U) return 256U; // button 7 LED bit
-    if (btn_num == 8U) return 512U; // button 8 LED bit
-    if (btn_num == 9U) return 1024U; // button 9 LED bit
-    if (btn_num == 10U) return 2048U; // button 10 LED bit
-    if (btn_num == 11U) return 4096U; // button 11 LED bit
-    if (btn_num == 12U) return 8192U; // button 12 LED bit
-    return 0U; // invalid button number
-}
-
-uint16_t get_pot_mask(uint8_t pot_num) { // map potentiometer 1..4 to SR1/SR2 bitmask
-    if (pot_num == 1U) return (1U << 6); // pot 1 LED bit
-    if (pot_num == 2U) return (1U << 7); // pot 2 LED bit
-    if (pot_num == 3U) return (1U << 14); // pot 3 LED bit
-    if (pot_num == 4U) return (1U << 15); // pot 4 LED bit
-    return 0U; // invalid pot number
-}
-
-uint8_t get_moving_pot_bit(uint8_t pot_num) { // map pot 1..4 to MovingPots bit (0bABCD)
-    if (pot_num == 1U) return 0b0001U; // bit D for pot 1
-    if (pot_num == 2U) return 0b0010U; // bit C for pot 2
-    if (pot_num == 3U) return 0b0100U; // bit B for pot 3
-    if (pot_num == 4U) return 0b1000U; // bit A for pot 4
-    return 0U; // invalid pot number
-}
-
-void update_streak_bar(void) { // update SR3 streak LEDs in Code A style
-    streak_count = streak_count + 1; // increment consecutive valid step streak
-
-    if (streak_count == 5) { // reset streak after 5 steps
-        turn_on_leds_s3(0b00000000); // clear SR3 LEDs
-        streak_count = 0; // reset streak counter to zero
-    }
-
-    if (streak_count == 0) { // zero streak state
-        turn_on_leds_s3(0b00000000); // turn off all SR3 LEDs
-    }
-
-    if (streak_count == 1) { // first streak step
-        turn_on_leds_s3(0b00000001); // turn on first SR3 LED
-    }
-
-    if (streak_count == 2) { // second streak step
-        turn_on_leds_s3(0b00000011); // turn on first two SR3 LEDs
-    }
-
-    if (streak_count == 3) { // third streak step
-        turn_on_leds_s3(0b00000111); // turn on first three SR3 LEDs
-    }
-
-    if (streak_count == 4) { // fourth streak step and bonus
-        score = score + STREAK_BONUS_POINTS; // add streak bonus points
-        turn_on_leds_s3(0b00001111); // turn on all four SR3 LEDs
-        Lcd_CmdWrite(ClrScreen); // clear LCD display
-        Lcd_CmdWrite(FirstLine); // move cursor to line 1
-        Message_LCD((unsigned char *)"J5 Increible    "); // print celebration message
-        Lcd_CmdWrite(SecondLine); // move cursor to line 2
-        Message_LCD((unsigned char *)"J5 Puntaje: "); // print score label
-        lcd_print_uint16(score); // print updated score
-        Message_LCD((unsigned char *)"    "); // clear extra spaces
-        __delay_ms(1200); // pause on celebration message
-        Lcd_CmdWrite(ClrScreen); // clear LCD display
+uint16_t get_pot_adc(uint8_t num) { // return current ADC reading for target potentiometer step
+    if (num == 16U) return adc_pot4; // return pot 4 ADC reading for step 16
+    if (num == 15U) return adc_pot3; // return pot 3 ADC reading for step 15
+    if (num == 8U)  return adc_pot2; // return pot 2 ADC reading for step 8
+    if (num == 7U)  return adc_pot1; // return pot 1 ADC reading for step 7
+    else{ // non-potentiometer step
+        return 0U; // return 0 when no pot is associated
     }
 }
 
-void run_follower_game(void) { // transition requires matching LED bit AND MovingPots bit
-    uint8_t waiting_for_pot = 0U; // 0 = button step, 1 = pot step
-    uint8_t has_active_pot = 0U; // 0 = initial button step, 1 = keep pot LED and require MovingPots bit
-    uint8_t target_btn = (uint8_t)((generate_random_number() % 12) + 1); // pick starting button 1..12
-    uint8_t target_pot = 0U; // target pot 1..4
+int generate_random_number(void) { // generate pseudo-random step number in 1..16
+    unsigned int seed = (unsigned int)TMR0L; // use Timer0 low byte as seed
+    srand(seed); // seed standard pseudo-random generator
+    return (rand() % 16) + 1; // return random integer from 1 to 16
+}
 
-    read_in(); // read initial ADC values
-    prev_adc_pot1 = adc_pot1; // initialize previous pot 1 reading
-    prev_adc_pot2 = adc_pot2; // initialize previous pot 2 reading
-    prev_adc_pot3 = adc_pot3; // initialize previous pot 3 reading
-    prev_adc_pot4 = adc_pot4; // initialize previous pot 4 reading
-    MovingPots = 0b0000; // reset MovingPots at start
-    turn_on_leds_s3(0b00000000); // clear SR3 LEDs at start
+void lcd_print_uint16(uint16_t val) { // print unsigned 16-bit integer to LCD digit by digit
+    char buf[6]; // buffer holding up to 5 ASCII digits plus null terminator
+    uint8_t idx = 0U; // index tracking digits written to buffer
 
-    while (1) { // main game loop
-        read_in(); // read button ladder and potentiometers
-        update_moving_pots(); // update MovingPots = 0bABCD across Timer2 gap
+    if (val == 0U) { // handle zero score explicitly
+        Lcd_DataWrite('0'); // write ASCII character '0' to LCD
+        return; // exit early after writing zero
+    }
 
-        uint16_t target_btn_mask = get_button_mask(target_btn); // expected button LED bit in LEDS
-        uint8_t btn_matched = (adc_in < 1000U && get_led_number_for_adc(adc_in) == target_btn_mask) ? 1U : 0U; // right button LED bit pressed
-        uint8_t pot_moving = (target_pot >= 1U && target_pot <= 4U && ((MovingPots & get_moving_pot_bit(target_pot)) != 0U)) ? 1U : 0U; // target pot bit active in MovingPots
+    while (val > 0U && idx < 5U) { // extract decimal digits from least to most significant
+        buf[idx] = (char)('0' + (val % 10U)); // convert least-significant digit to ASCII
+        val /= 10U; // shift value right by one decimal place
+        idx++; // advance digit index
+    }
 
-        if (!waiting_for_pot) { // button step: turn on button LED (and keep pot LED on after first pot step)
-            uint16_t active_pot_mask = has_active_pot ? get_pot_mask(target_pot) : 0U; // keep pot LED lit when transitioning from pot
-            LEDS = target_btn_mask | active_pot_mask; // set active LEDs in LEDS
-            turn_on_leds_combined(LEDS); // output LEDs to SR1 and SR2
+    while (idx > 0U) { // write extracted digits from most to least significant
+        idx--; // step back one index in buffer
+        Lcd_DataWrite((unsigned char)buf[idx]); // send ASCII digit to LCD
+    }
+}
 
-            if (!has_active_pot) { // initial step before any pot is active: press right button bit
-                if (btn_matched) { // right button bit pressed
-                    uint8_t next_pot = (uint8_t)((generate_random_number() % 4) + 1); // choose pot 1..4
-                    if (next_pot == target_pot) next_pot = (uint8_t)((next_pot % 4) + 1); // avoid repeating same pot
-                    target_pot = next_pot; // set target pot
-                    waiting_for_pot = 1U; // switch to pot step
-                }
-            } else { // pot-to-button transition: require right button bit AND MovingPots bit
-                if (btn_matched && pot_moving) { // both right button LED bit and MovingPots bit active
-                    score++; // increment score
-                    uint8_t next_pot = (uint8_t)((generate_random_number() % 4) + 1); // choose next pot 1..4
-                    if (next_pot == target_pot) next_pot = (uint8_t)((next_pot % 4) + 1); // avoid repeating same pot
-                    target_pot = next_pot; // set next target pot
-                    waiting_for_pot = 1U; // switch to next pot step
+void show_intro_screen(void) { // display introductory screen on LCD
+    Lcd_CmdWrite(ClrScreen); // clear LCD display
+    Lcd_CmdWrite(FirstLine); // move cursor to start of line 1
+    Message_LCD((unsigned char *)"Sigue la"); // print line 1 text
+    Lcd_CmdWrite(SecondLine); // move cursor to start of line 2
+    Message_LCD((unsigned char *)"secuencia"); // print line 2 text
+    __delay_ms(1500); // hold intro screen for 1.5 seconds
+}
 
-                    Lcd_CmdWrite(FirstLine); // move cursor to line 1
-                    Message_LCD((unsigned char *)"J5 Puntaje: "); // print score label
-                    lcd_print_uint16(score); // print score
-                    Message_LCD((unsigned char *)"    "); // clear trailing spaces
-                    Lcd_CmdWrite(SecondLine); // move cursor to line 2
-                    Message_LCD((unsigned char *)"J5 Sigue asi!   "); // show feedback message
-                    update_streak_bar(); // update SR3 streak bar
-                }
+void show_remember_screen(void) { // display sequence playback prompt on LCD
+    Lcd_CmdWrite(ClrScreen); // clear LCD display
+    Lcd_CmdWrite(FirstLine); // move cursor to start of line 1
+    Message_LCD((unsigned char *)"Recuerda"); // print line 1 text
+    Lcd_CmdWrite(SecondLine); // move cursor to start of line 2
+    Message_LCD((unsigned char *)"la secuencia"); // print line 2 text
+}
+
+void show_turn_screen(void) { // display player turn prompt and live score on LCD
+    Lcd_CmdWrite(ClrScreen); // clear LCD display
+    Lcd_CmdWrite(FirstLine); // move cursor to start of line 1
+    Message_LCD((unsigned char *)"Tu turno"); // print player turn text
+    Lcd_CmdWrite(SecondLine); // move cursor to start of line 2
+    Message_LCD((unsigned char *)"Puntaje: "); // print score label
+    lcd_print_uint16(puntaje); // print current player score
+}
+
+void show_success_screen(void) { // display round success message on LCD
+    Lcd_CmdWrite(ClrScreen); // clear LCD display
+    Lcd_CmdWrite(FirstLine); // move cursor to start of line 1
+    Message_LCD((unsigned char *)"Bien hecho!"); // print success text
+    __delay_ms(600); // hold success message briefly
+}
+
+void show_lose_screen(void) { // reset game state and display game-over score on LCD
+    uint16_t final_score = puntaje; // save final score before resetting
+    seq_len = 0U; // reset sequence length to zero
+    puntaje = 0U; // reset player score to zero
+    streak = 0; // reset streak counter to zero
+    turn_on_leds_s3(0b00000000); // clear shift register 3 LEDs on loss
+    LEDS = 0U; // clear LED bitmask
+    turn_on_leds_combined(LEDS); // turn off all shift register 1 & 2 LEDs
+
+    Lcd_CmdWrite(ClrScreen); // clear LCD display
+    Lcd_CmdWrite(FirstLine); // move cursor to start of line 1
+    Message_LCD((unsigned char *)"Perdiste"); // print lose message on line 1
+    Lcd_CmdWrite(SecondLine); // move cursor to start of line 2
+    Message_LCD((unsigned char *)"Puntaje: "); // print final score label on line 2
+    lcd_print_uint16(final_score); // display player's final score
+    __delay_ms(2000); // hold lose screen so score can be read
+}
+
+void display_memory_sequence(void) { // append one step, show prompt, and display sequence
+    if (seq_len < MAX_SEQ_LEN) { // guard against sequence array overflow
+        sequence[seq_len] = (uint8_t)generate_random_number(); // append new random step
+        seq_len++; // increment sequence length
+    }
+
+    show_remember_screen(); // display "Recuerda la secuencia" on LCD
+
+    for (uint8_t i = 0U; i < seq_len; i++) { // iterate through each step in sequence
+        LEDS = map_step_to_leds(sequence[i]); // map step to 16-bit LED mask
+        turn_on_leds_combined(LEDS); // output LED mask to shift registers
+        __delay_ms(1000); // keep step LED on for 1 second
+
+        LEDS = 0U; // clear LED mask between steps
+        turn_on_leds_combined(LEDS); // turn off LEDs between steps
+        __delay_ms(750); // pause between sequence steps
+    }
+}
+
+uint8_t wait_for_pot_change(uint8_t expected_num) { // wait until target pot moves by threshold
+    uint16_t target_mask = map_step_to_leds(expected_num); // get LED mask for target pot step
+    read_in(); // sample ADC channels
+    uint16_t start_val = get_pot_adc(expected_num); // capture starting ADC reading for pot
+
+    while (1) { // poll until target pot moves enough or wrong button is pressed
+        read_in(); // refresh ADC readings
+        uint16_t curr_val = get_pot_adc(expected_num); // read current ADC value of target pot
+        int32_t diff = abs((int32_t)curr_val - (int32_t)start_val); // compute change from starting reading
+
+        if (diff >= POT_CHANGE_THRESHOLD) { // check if pot movement reached threshold
+            
+            LEDS = target_mask; // light only the LED mapped to this pot step
+            turn_on_leds_combined(LEDS); // push LED mask to shift registers
+            __delay_ms(250); // keep the pot LED lit briefly
+            
+            
+            LEDS = 0U ; // clear LED mask
+            turn_on_leds_combined(LEDS); // turn off LEDs
+
+            prev_adc_pot1 = adc_pot1; // sync previous pot 1 reading
+            prev_adc_pot2 = adc_pot2; // sync previous pot 2 reading
+            prev_adc_pot3 = adc_pot3; // sync previous pot 3 reading
+            prev_adc_pot4 = adc_pot4; // sync previous pot 4 reading
+            return 1U; // return success for pot step
+        }
+
+        if (adc_in < 1000U) { // check if button ladder voltage dropped
+            __delay_ms(5); // wait for ladder voltage to settle
+            read_in(); // re-read ADC channels after delay
+            if (adc_in < 1000U && get_led_number_for_adc(adc_in) != 0U) { // check if a valid button was pressed
+                return 0U; // fail step if player pressed a button on a pot step
             }
-        } else { // pot step: keep button LED and target pot LED on; require right button bit AND MovingPots bit
-            LEDS = target_btn_mask | get_pot_mask(target_pot); // set button and pot bits in LEDS
-            turn_on_leds_combined(LEDS); // output LEDs to SR1 and SR2
+        }
+    }
+}
 
-            if (btn_matched && pot_moving) { // both right button LED bit and MovingPots bit active
-                score++; // increment score
-                uint8_t next_btn = (uint8_t)((generate_random_number() % 12) + 1); // choose next button 1..12
-                if (next_btn == target_btn) next_btn = (uint8_t)((next_btn % 12) + 1); // avoid repeating same button
-                target_btn = next_btn; // set new target button
-                has_active_pot = 1U; // keep pot LED on and require MovingPots bit during button step
-                waiting_for_pot = 0U; // switch to button step
+uint8_t wait_for_button_match(uint16_t expected_mask) { // use state_machine to detect LED mask and compare to expected_mask
+    state = STATE_IDLE; // start state machine in idle for a fresh button read
+    led_pressed = 0; // clear pressed flag before polling
+    LEDS = 0U; // clear LED mask before polling
 
-                Lcd_CmdWrite(FirstLine); // move cursor to line 1
-                Message_LCD((unsigned char *)"J5 Puntaje: "); // print score label
-                lcd_print_uint16(score); // print score
-                Message_LCD((unsigned char *)"    "); // clear trailing spaces
-                Lcd_CmdWrite(SecondLine); // move cursor to line 2
-                Message_LCD((unsigned char *)"J5 Sigue asi!   "); // show feedback message
-                update_streak_bar(); // update SR3 streak bar
+    while (1) { // run state machine until a validated button press is locked
+        read_in(); // sample ADC channels (updates adc_in)
+        state_machine(); // advance debouncing/detection state machine and set LEDS / led_pressed
+
+        if (led_pressed) { // check if state_machine reached STATE_LOCK with a validated button
+            uint16_t detected_mask = LEDS & 0b0011111100111111U; // extract detected button LED bits (mask out pot bits)
+
+            if (detected_mask != expected_mask) { // compare state-machine detected LED mask against expected mask
+                LEDS = 0U; // clear LED mask on mismatch
+                turn_on_leds_combined(LEDS); // turn off LEDs on shift registers
+                led_pressed = 0; // reset pressed flag
+                state = STATE_IDLE; // return state machine to idle
+                return 0U; // return failure for wrong button
+            }
+
+            turn_on_leds_combined(LEDS); // display matched button LED on shift registers
+
+            while (led_pressed) { // wait until player releases button and state_machine unlocks
+                read_in(); // refresh ADC readings
+                state_machine(); // let state_machine detect release (adc_in >= 1000U) and clear led_pressed
+            }
+
+            LEDS = 0U; // clear LED mask after button release
+            turn_on_leds_combined(LEDS); // turn off shift register LEDs
+            return 1U; // return success for matched button step
+        }
+    }
+}
+
+void register_sequence(void) { // validate all player inputs, update score, and drive SR3 streak
+    show_turn_screen(); // display "Tu turno" and current score on LCD
+
+    for (uint8_t i = 0U; i < seq_len; i++) { // validate each step in sequence
+        uint8_t expected_num = sequence[i]; // fetch expected step number
+        uint8_t ok = 0U; // store pass/fail status for current step
+
+        if (is_pot_step(expected_num)) { // check if step is a potentiometer step
+            ok = wait_for_pot_change(expected_num); // wait for required pot movement
+        } 
+        
+        else { // handle button ladder step
+            uint16_t expected_mask = map_step_to_leds(expected_num); // get expected 16-bit LED mask from step
+           
+            if (expected_mask == 0U) { // reject unmapped step number
+                ok = 0U; // mark step failed
+            } 
+            
+            else { // validate button press through state_machine against expected_mask
+                ok = wait_for_button_match(expected_mask); // compare detected LED mask with expected_mask
             }
         }
 
-        Lcd_CmdWrite(FirstLine); // keep score updated on line 1
-        Message_LCD((unsigned char *)"J5 Puntaje: "); // print score label
-        lcd_print_uint16(score); // print score
-        Message_LCD((unsigned char *)"    "); // clear trailing spaces
-        Lcd_CmdWrite(SecondLine); // keep line 2 updated
-        Message_LCD((unsigned char *)"J5              "); // clear feedback text on line 2
+        if (!ok) { // handle incorrect player input
+            show_lose_screen(); // reset game and show "Perdiste" + final score
+            return; // exit sequence validation early
+        }
+
+        puntaje = puntaje + 1; // increment player score for valid step
+
+        Lcd_CmdWrite(SecondLine + 9); // position LCD cursor after "Puntaje: "
+        lcd_print_uint16(puntaje); // refresh live score on LCD
+    }
+    
+    show_success_screen(); // show "Bien hecho!" when full sequence is matched
+    streak  = streak + 1; // increment consecutive valid round streak
+    
+    if (streak == 5){ // reset streak after completing 5 rounds in a row
+        turn_on_leds_s3(0b00000000); // clear shift register 3 LEDs
+        streak = 0; // reset streak counter to zero
+    }
+    
+    if (streak == 0){ // zero streak state
+        turn_on_leds_s3(0b00000000); // turn off all SR3 LEDs
+    }
+    else if (streak == 1){ // streak of 1
+        turn_on_leds_s3(0b00000001); // turn on SR3 bit 0
+    }
+    else if (streak == 2){ // streak of 2
+        turn_on_leds_s3(0b00000010); // turn on SR3 bit 1
+    }
+    else if (streak == 3){ // streak of 3
+        turn_on_leds_s3(0b00000100); // turn on SR3 bit 2
+    }
+    else if (streak == 4){ // streak of 4
+        turn_on_leds_s3(0b00001000); // turn on SR3 bit 3
     }
 }
 
-void main(void) { // initialize hardware and start game
-    Init_Ports(); // configure ports
-    Init_LCD(); // configure LCD
-    Init_ADC_Module(); // configure ADC
-    init_timer0(); // configure Timer0
-    init_timer2(); // configure Timer2 for pot movement gap
-    state = STATE_IDLE; // set initial state
-    LEDS = 0U; // clear LED mask
-    turn_on_leds_combined(0U); // turn off SR1 and SR2 LEDs
-    turn_on_leds_s3(0b00000000); // turn off SR3 LEDs
-    run_follower_game(); // start follower game
+void main(void) { // main program entry point
+    state = STATE_IDLE; // initialize state machine to idle
+    LEDS = 0U; // clear LED mask at startup
+
+    Init_Ports(); // configure I/O pins and shift register lines
+    Init_ADC_Module(); // configure ADC channels and clock
+    Init_LCD(); // initialize character LCD
+    init_timer0(); // configure and start Timer0 interrupts
+    show_intro_screen(); // display initial intro screen on LCD
+
+    Lcd_CmdWrite(ClrScreen); // clear LCD before initial label
+    Lcd_CmdWrite(FirstLine); // set cursor to start of first line
+    Message_LCD((unsigned char *)"Presiona el LED"); // prompt user on line 1
+
+    read_in(); // take initial ADC readings
+    prev_adc_in   = adc_in; // store initial button ladder reading
+    prev_adc_pot1 = adc_pot1; // store initial pot 1 baseline
+    prev_adc_pot2 = adc_pot2; // store initial pot 2 baseline
+    prev_adc_pot3 = adc_pot3; // store initial pot 3 baseline
+    prev_adc_pot4 = adc_pot4; // store initial pot 4 baseline
+
+    while (1) { // main loop
+        uint8_t chosen_step = 7U; // start with a pot step so loop runs at least once
+        uint16_t target_mask = 0U; // 16-bit mask for the LED the user must press
+
+        // Pick a step that is not a potentiometer (7, 8, 15, 16) and has a valid LED mask
+        while (is_pot_step(chosen_step) || target_mask == 0U) {
+            chosen_step = (uint8_t)generate_random_number();
+            target_mask = map_step_to_leds(chosen_step);
+        }
+
+        // Light the target LED and reset state machine for a fresh press
+        state = STATE_IDLE;
+        led_pressed = 0;
+        LEDS = 0U;
+        turn_on_leds_combined(target_mask);
+
+        // Wait until a button press is validated and locked
+        while (!led_pressed) {
+            read_in();
+            state_machine();
+        }
+
+        // Extract only the button LED bits (exclude pot bits 15, 14, 7, 6)
+        uint16_t pressed_mask = LEDS & 0b0011111100111111U;
+
+        // Wait for the user to release the button before moving on
+        while (led_pressed) {
+            read_in();
+            state_machine();
+        }
+
+        // Turn off LEDs between rounds
+        LEDS = 0U;
+        turn_on_leds_combined(LEDS);
+
+        if (pressed_mask == target_mask) {
+            Lcd_CmdWrite(SecondLine);
+            Message_LCD((unsigned char *)"Correcto!       ");
+            __delay_ms(300);
+            Lcd_CmdWrite(SecondLine);
+            Message_LCD((unsigned char *)"                ");
+        } else {
+            Lcd_CmdWrite(SecondLine);
+            Message_LCD((unsigned char *)"Intenta de nuevo");
+            __delay_ms(500);
+            Lcd_CmdWrite(SecondLine);
+            Message_LCD((unsigned char *)"                ");
+        }
+    }
 }
