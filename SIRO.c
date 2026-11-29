@@ -80,9 +80,9 @@
 #define FirstLine 0x80 // Cursor beginning of first line  //
 #define SecondLine 0xC0 // Cursor beginning of second line //
 #define TwoLines57Mat 0x38 // Two lines, 5x7 matrix
-#define Delay_LCD 20 // Delay for LCD ENABLE pin
-#define Delay_Shift 10 // Delay for char shifts in LCD - instant
-#define Delay_Auto 10 // Delay for automatic display - instant
+#define Delay_LCD 1 // Delay for LCD ENABLE pin
+#define Delay_Shift 1 // Delay for char shifts in LCD - instant
+#define Delay_Auto 1 // Delay for automatic display - instant
 #define Delay_LED 200 // Delay for blinking LED
 #define LCD_Port PORTD // LCD display connected to PORTA
 #define LCD_Tris TRISD // LCD display I/O pin selection
@@ -97,10 +97,25 @@
 
 // Variables holding the 5 ADC readings (0..1023)
 uint16_t adc_in   = 0; // AN0 (RA0)
+
+uint16_t prev_adc_in = 0; 
+
 uint16_t adc_pot1 = 0; // AN1 (RA1)
 uint16_t adc_pot2 = 0; // AN2 (RA2)
 uint16_t adc_pot3 = 0; // AN3 (RA3)
 uint16_t adc_pot4 = 0; // AN4 (RA5)
+
+uint16_t prev_adc_pot1 = 0; 
+uint16_t prev_adc_pot2 = 0; 
+uint16_t prev_adc_pot3 = 0; 
+uint16_t prev_adc_pot4 = 0;
+
+// state machine states
+
+char STATE_IDLE = 0b00;
+char STATE_DETECTION = 0b01;
+char STATE_VALIDATION = 0b10;
+char STATE_LOCK = 0b11;
 
 // crystal frquency
 #define _XTAL_FREQ 20000000
@@ -111,7 +126,10 @@ uint16_t adc_pot4 = 0; // AN4 (RA5)
 #define SR2A RB6
 #define SR2CLK RB7
 
-
+// state machine states
+char state; // idle, led_detection, led_validation, led_lock
+int led_pressed = 0;
+uint8_t abcd; 
 
 void Init_Ports(void)
 {
@@ -176,9 +194,14 @@ void Init_LCD(){
 }
 
 void Init_ADC_Module(){
-    ADCON1 = 0x0A;        // AN0..AN4 analog, AN5..AN12 digital
+    ADCON1 = 0x0A;        // AN0 to AN4 analog, AN5 to AN12 digital
     ADFM = 1; // A/D result right justified
-
+    
+    
+    PCFG3 = 1; // AN0 to AN4 analog
+    PCFG2 = 0;
+    PCFG1 = 1;
+    PCFG0 = 0;
               // A0 channel is selected
     CHS3 = 0;
     CHS2 = 0;
@@ -187,11 +210,6 @@ void Init_ADC_Module(){
 
     VCFG1 = 0; // VREF+ 5V
     VCFG0 = 0; // VREF- 0V
-
-    PCFG3 = 1; // Only A0-A1 pins configured as analog
-    PCFG2 = 1;
-    PCFG1 = 0;
-    PCFG0 = 1;
 
     ADCS2 = 0; // configure the ADC clock
     ADCS1 = 1;
@@ -327,24 +345,222 @@ void update_LEDs(void) {
     }
 }
 
+uint16_t get_led_number_for_adc(uint16_t val) {
+    if (val <= 30U) return 1U; // led 1
+    if (val >= 71U && val <= 111U) return 2U; // led 2
+    if (val >= 160U && val <= 200U) return 4U; // led 3
+    if (val >= 233U && val <= 273U) return 8U; // led 4
+    if (val >= 303U && val <= 343U) return 16U; // led 5
+    if (val >= 346U && val <= 386U) return 32U; // led 6
+    if (val >= 401U && val <= 441U) return 256U; // led 7
+    if (val >= 447U && val <= 467U) return 512U; // led 8
+    if (val >= 534U && val <= 574U) return 1024U; // led 9
+    if (val >= 636U && val <= 676U) return 2048U; // led 10
+    if (val >= 724U && val <= 764U) return 4096U; // led 11
+    if (val >= 823U && val <= 863U) return 8192U; // led 12
+    return 0U; // led 0 (none))
+}
+
+void state_machine(void) {
+    static uint16_t candidate_number = 0U;
+
+    if (state == STATE_IDLE) {
+        if (adc_in < 1000U) {
+            state = STATE_DETECTION; // change to state detection if the voltage drops down a threshold
+        } else {
+            LEDS = LEDS & 0b1100000011000000U; // keep bits 15,14,7 and 6 (pots)
+            led_pressed = 0;
+            return;
+        }
+    } 
+    
+    else if (state == STATE_DETECTION) {
+        __delay_ms(1); // Wait till the capacitor's voltage settles
+        read_in();
+
+        if (adc_in >= 1000U) {  // confirm a button was pressed
+            candidate_number = 0U;
+            state = STATE_IDLE;
+            return;
+        } else {
+            candidate_number = get_led_number_for_adc(adc_in); // read a candidate number
+            if (candidate_number != 0U) { // confirm it's not 5V
+                state = STATE_VALIDATION;
+            } else {
+                state = STATE_IDLE;
+                return;
+            }
+        }
+    } 
+    
+    else if (state == STATE_VALIDATION) {
+        uint8_t valid = 1;
+        for (int i = 0; i < 5; i++) {  // validate 5 times, with a gap of 5 ms
+            __delay_ms(5);
+            read_in();
+            if (get_led_number_for_adc(adc_in) != candidate_number) {
+                valid = 0;
+                state = STATE_DETECTION;
+                break;
+            }
+        }
+
+        if (valid) {
+            LEDS = (LEDS & 0b1100000011000000U) | candidate_number; // keep bits 15,14,7 and 6 (pots) + candidate number
+            led_pressed = 1;
+            state = STATE_LOCK;
+        }
+    } 
+    
+    else if (state == STATE_LOCK) {
+        LEDS = (LEDS & 0b1100000011000000U) | candidate_number; // keep bits 15,14,7 and 6 (pots) + candidate number
+        led_pressed = 1;
+        if (adc_in >= 1000U) {
+            candidate_number = 0U;
+            led_pressed = 0;
+            LEDS = LEDS & 0b1100000011000000U;
+            state = STATE_IDLE;
+            return;
+        }
+    } 
+    
+    else {
+        candidate_number = 0U;
+        led_pressed = 0;
+        LEDS = LEDS & 0b1100000011000000U; // keep bits 15,14,7 and 6 (pots)
+        state = STATE_IDLE;
+        return;
+    }
+}
+
+void check_pots(void) {
+    uint8_t a = 0U;
+    uint8_t b = 0U;
+    uint8_t c = 0U;
+    uint8_t d = 0U;
+
+    abcd = 0U;
+
+    if (abs((int32_t)prev_adc_pot4 - (int32_t)adc_pot4) > 30) {
+        a = 1U;
+    }
+
+    if (abs((int32_t)prev_adc_pot3 - (int32_t)adc_pot3) > 30) {
+        b = 1U;
+    }
+
+    if (abs((int32_t)prev_adc_pot2 - (int32_t)adc_pot2) > 30) {
+        c = 1U;
+    }
+
+    if (abs((int32_t)prev_adc_pot1 - (int32_t)adc_pot1) > 30) {
+        d = 1U;
+    }
+
+    abcd = (uint8_t)((a << 3) | (b << 2) | (c << 1) | d);
+    if (a){
+        LEDS |= (1U << 15); // insert a 1 to the 16th bit
+    }
+    
+    else{
+        LEDS &= ~(1U << 15);
+    }
+    
+    if (b){
+        LEDS |= (1U << 14); // insert a 1 to the 15th bit
+    }
+    
+    else{
+        LEDS &= ~(1U << 14);
+    }
+    
+    if (c){
+        LEDS |= (1U << 7); // insert a 1 to the 8th bit
+    }
+    
+    else{
+        LEDS &= ~(1U << 7);
+    }
+    
+    if (d){
+        LEDS |= (1U << 6); // insert a 1 to the 8th bit
+    }
+    
+    else{
+        LEDS &= ~(1U << 6);
+    }
+}
+
+volatile uint8_t tick_5ms_flag = 0U; // flag that becomes 1 every 5ms of timer0
+volatile int tick_count = 0; // global variable tick counts
+
+void init_timer0(void) {
+    T0CONbits.TMR0ON = 0;    // Stop Timer0 during setup
+    T0CONbits.T08BIT = 1;    // 8-bit mode
+    T0CONbits.T0CS   = 0;    // Internal clock (FOSC/4)
+    T0CONbits.PSA    = 0;     // Assign prescaler to Timer0
+    T0CONbits.T0PS   = 0b111; // 1:256 prescaler TMR0L increments only once every 256 instruction cycles
+                              // 20 MHz / 4 = 5 MHz, 1/5MHz = 0.2 us, so TMR0L increments every 51.2 us
+                              // 51.2 us X 8 = 409.6 us
+                              // 409.6 X 20 = 8.192 ms
+
+    TMR0L = 0b00000000;       // starts at zero  
+    INTCONbits.TMR0IF = 0;   // Clear overflow flag
+    INTCONbits.TMR0IE = 1;   // Enable Timer0 interrupt
+    INTCONbits.GIE    = 1;   // Enable global interrupts
+
+    T0CONbits.TMR0ON = 1;    // Start Timer0
+}
+
+void __interrupt() isr(void) {
+    if (INTCONbits.TMR0IF) {
+        INTCONbits.TMR0IF = 0; // clear the flag
+        TMR0L = 0b00000000; // reset to zero
+        tick_5ms_flag = 1U; // flag 1, overflow
+        tick_count  = tick_count + 1;
+    }
+}
+
+
 void main(void) {
     char adc_num[8];
+    state = STATE_IDLE;
 
     Init_Ports();
     Init_ADC_Module();
     Init_LCD();
+    init_timer0();
 
     Lcd_CmdWrite(ClrScreen);
     Lcd_CmdWrite(FirstLine);
     Message_LCD("ADC: ");
+ 
+    read_in();
+    prev_adc_pot1 = adc_pot1;
+    prev_adc_pot2 = adc_pot2;
+    prev_adc_pot3 = adc_pot3;
+    prev_adc_pot4 = adc_pot4;
 
     while (1) {
+        prev_adc_in   = adc_in;
         read_in();
-        update_LEDs();
+
+        state_machine();
+
+        if (tick_count == 20){
+            tick_count = 0;
+            check_pots();
+            prev_adc_pot1 = adc_pot1;
+            prev_adc_pot2 = adc_pot2;
+            prev_adc_pot3 = adc_pot3;
+            prev_adc_pot4 = adc_pot4;
+        }
+        
+        
+        
         sprintf(adc_num, "%04u", (unsigned int)adc_in);
         Lcd_CmdWrite(FirstLine + 5); // Move cursor right after "ADC: ", 5 chars
         Message_LCD(adc_num);
         turn_on_leds_combined(LEDS);
-        __delay_ms(100);
     }
 }
