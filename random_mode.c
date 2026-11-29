@@ -533,8 +533,8 @@ void init_timer0(void) {
     T0CONbits.PSA    = 0;     // Assign prescaler to Timer0
     T0CONbits.T0PS   = 0b111; // 1:256 prescaler TMR0L increments only once every 256 instruction cycles
                               // 20 MHz / 4 = 5 MHz, 1/5MHz = 0.2 us, so TMR0L increments every 51.2 us
-                              // 51.2 us X 8 = 409.6 us
-                              // 409.6 X 20 = 8.192 ms
+                              // 51.2 us X 256 = 13.107 ms
+                              // 13.107 X 4 = 52.428 ms  so we should check every 4 overflows
 
     TMR0L = 0b00000000;       // starts at zero  
     INTCONbits.TMR0IF = 0;   // Clear overflow flag
@@ -704,16 +704,19 @@ uint8_t wait_for_pot_change(uint8_t expected_num) { // wait until target pot mov
     read_in(); // sample ADC channels
     uint16_t start_val = get_pot_adc(expected_num); // capture starting ADC reading for pot
 
-    LEDS = target_mask; // set LED mask for target pot prompt
-    turn_on_leds_combined(LEDS); // display target pot LED mask
-
     while (1) { // poll until target pot moves enough or wrong button is pressed
         read_in(); // refresh ADC readings
         uint16_t curr_val = get_pot_adc(expected_num); // read current ADC value of target pot
         int32_t diff = abs((int32_t)curr_val - (int32_t)start_val); // compute change from starting reading
 
         if (diff >= POT_CHANGE_THRESHOLD) { // check if pot movement reached threshold
-            LEDS = 0U; // clear LED mask
+            
+            LEDS = target_mask; // light only the LED mapped to this pot step
+            turn_on_leds_combined(LEDS); // push LED mask to shift registers
+            __delay_ms(250); // keep the pot LED lit briefly
+            
+            
+            LEDS = 0U ; // clear LED mask
             turn_on_leds_combined(LEDS); // turn off LEDs
 
             prev_adc_pot1 = adc_pot1; // sync previous pot 1 reading
@@ -777,11 +780,15 @@ void register_sequence(void) { // validate all player inputs, update score, and 
         if (is_pot_step(expected_num)) { // check if step is a potentiometer step
             ok = wait_for_pot_change(expected_num); // wait for required pot movement
         } 
+        
         else { // handle button ladder step
             uint16_t expected_mask = map_step_to_leds(expected_num); // get expected 16-bit LED mask from step
+           
             if (expected_mask == 0U) { // reject unmapped step number
                 ok = 0U; // mark step failed
-            } else { // validate button press through state_machine against expected_mask
+            } 
+            
+            else { // validate button press through state_machine against expected_mask
                 ok = wait_for_button_match(expected_mask); // compare detected LED mask with expected_mask
             }
         }
@@ -824,7 +831,7 @@ void register_sequence(void) { // validate all player inputs, update score, and 
 
 void main(void) { // main program entry point
     char adc_num[8]; // buffer for formatted ADC string on LCD
-    uint8_t ovf_count = 0U; // count Timer0 overflows for periodic pot checks
+    int ovf_count = 0; // count Timer0 overflows for periodic pot checks
 
     state = STATE_IDLE; // initialize state machine to idle
     LEDS = 0U; // clear LED mask at startup
@@ -852,10 +859,10 @@ void main(void) { // main program entry point
 
         if (tmr0_ovf_flag) { // check if Timer0 overflow occurred
             tmr0_ovf_flag = 0U; // clear overflow flag
-            ovf_count++; // increment overflow counter
+            ovf_count = ovf_count + 1; // increment overflow counter
 
-            if (ovf_count >= 4U) { // check if overflow threshold reached
-                ovf_count = 0U; // reset overflow counter
+            if (ovf_count >= 4) { // check if overflow threshold reached
+                ovf_count = 0; // reset overflow counter
                 check_pots(); // check for potentiometer movement
                 prev_adc_pot1 = adc_pot1; // update pot 1 previous value
                 prev_adc_pot2 = adc_pot2; // update pot 2 previous value
@@ -864,16 +871,5 @@ void main(void) { // main program entry point
                 turn_on_leds_combined(LEDS); // push updated LEDs to shift registers
             }
         }
-
-        prev_adc_in = adc_in; // save previous button ladder value
-        read_in(); // sample latest ADC values
-
-        if (adc_in != prev_adc_in) { // refresh LCD only when ADC input changes
-            sprintf(adc_num, "%04u", (unsigned int)adc_in); // format 4-digit ADC value
-            Lcd_CmdWrite(FirstLine + 5); // move cursor right after "ADC: "
-            Message_LCD((unsigned char *)adc_num); // write formatted ADC value to LCD
-        }
-
-        turn_on_leds_combined(LEDS); // keep shift register LEDs synced with LEDS variable
     }
 }
