@@ -553,14 +553,14 @@ void __interrupt() isr(void) {
     }
 }
 
-#define MAX_SEQ_LEN 64U // maximum number of steps that can be stored in sequence
-#define POT_CHANGE_THRESHOLD 200 // minimum potentiometer ADC change required to count as moved
+#define MAX_SEQ_LEN 64U // maximum number of steps stored in the sequence
+#define POT_CHANGE_THRESHOLD 200 // minimum ADC change needed to count as a pot move
 
 uint8_t sequence[MAX_SEQ_LEN]; // array holding generated sequence step numbers
 uint8_t seq_len = 0U; // current length of the active sequence
 volatile uint8_t tmr0_ovf_flag = 0U; // flag set when Timer0 overflows
 uint16_t puntaje = 0U; // player score incremented on each valid input
-int streak = 0; // consecutive valid inputs tracked for shift register 3
+int streak = 0; // consecutive valid rounds tracked for SR3
 
 uint16_t map_step_to_leds(uint8_t step) { // convert a random step (1..16) exclusively to a 16-bit LED mask
     if (step == 1U) return 1U; // map step 1 to bit 0 mask
@@ -579,7 +579,7 @@ uint16_t map_step_to_leds(uint8_t step) { // convert a random step (1..16) exclu
     if (step == 14U) return 0b0010000000000000U; // map step 14 to 16-bit mask
     if (step == 15U) return 0b0100000000000000U; // map step 15 to 16-bit mask
     if (step == 16U) return 0b1000000000000000U; // map step 16 to 16-bit mask
-    return 0U; // return zero mask for any out-of-range step
+    return 0U; // return zero mask for any unmapped step
 }
 
 uint8_t is_pot_step(uint8_t num) { // check whether step number corresponds to a potentiometer
@@ -733,55 +733,56 @@ uint8_t wait_for_pot_change(uint8_t expected_num) { // wait until target pot mov
     }
 }
 
-uint8_t wait_for_button_match(uint16_t expected_mask) { // compare ADC-detected LED mask against expected mask
-    while (1) { // poll until valid button press and release occur
-        read_in(); // refresh ADC readings
-        if (adc_in < 1000U) { // check if button ladder dropped below idle high voltage
-            __delay_ms(5); // wait for ladder voltage to settle
-            read_in(); // re-read ADC channels after settling delay
+uint8_t wait_for_button_match(uint16_t expected_mask) { // use state_machine to detect LED mask and compare to expected_mask
+    state = STATE_IDLE; // start state machine in idle for a fresh button read
+    led_pressed = 0; // clear pressed flag before polling
+    LEDS = 0U; // clear LED mask before polling
 
-            uint16_t detected_mask = get_led_number_for_adc(adc_in); // convert ADC reading into detected LED mask
-            if (detected_mask == 0U) { // ignore out-of-range ADC noise
-                continue; // keep waiting for a valid button press
+    while (1) { // run state machine until a validated button press is locked
+        read_in(); // sample ADC channels (updates adc_in)
+        state_machine(); // advance debouncing/detection state machine and set LEDS / led_pressed
+
+        if (led_pressed) { // check if state_machine reached STATE_LOCK with a validated button
+            uint16_t detected_mask = LEDS & 0b0011111100111111U; // extract detected button LED bits (mask out pot bits)
+
+            if (detected_mask != expected_mask) { // compare state-machine detected LED mask against expected mask
+                LEDS = 0U; // clear LED mask on mismatch
+                turn_on_leds_combined(LEDS); // turn off LEDs on shift registers
+                led_pressed = 0; // reset pressed flag
+                state = STATE_IDLE; // return state machine to idle
+                return 0U; // return failure for wrong button
             }
 
-            if (detected_mask != expected_mask) { // compare detected LED mask with expected step mask
-                return 0U; // fail step if wrong button was pressed
-            }
+            turn_on_leds_combined(LEDS); // display matched button LED on shift registers
 
-            LEDS = detected_mask; // light matched LED
-            turn_on_leds_combined(LEDS); // shift out matched LED mask
-
-            while (1) { // wait until player releases button
+            while (led_pressed) { // wait until player releases button and state_machine unlocks
                 read_in(); // refresh ADC readings
-                if (adc_in >= 1000U) { // check if button returned to unpressed state
-                    break; // exit release wait loop
-                }
+                state_machine(); // let state_machine detect release (adc_in >= 1000U) and clear led_pressed
             }
 
             LEDS = 0U; // clear LED mask after button release
-            turn_on_leds_combined(LEDS); // turn off LEDs
-            return 1U; // return success for button step
+            turn_on_leds_combined(LEDS); // turn off shift register LEDs
+            return 1U; // return success for matched button step
         }
     }
 }
 
-void register_sequence(void) { // validate player inputs, update score, and drive SR3 streak
-    show_turn_screen(); // show "Tu turno" and current score on LCD
+void register_sequence(void) { // validate all player inputs, update score, and drive SR3 streak
+    show_turn_screen(); // display "Tu turno" and current score on LCD
 
     for (uint8_t i = 0U; i < seq_len; i++) { // validate each step in sequence
         uint8_t expected_num = sequence[i]; // fetch expected step number
         uint8_t ok = 0U; // store pass/fail status for current step
 
         if (is_pot_step(expected_num)) { // check if step is a potentiometer step
-            ok = wait_for_pot_change(expected_num); // wait for required pot rotation
+            ok = wait_for_pot_change(expected_num); // wait for required pot movement
         } 
         else { // handle button ladder step
-            uint16_t expected_mask = map_step_to_leds(expected_num); // get expected 16-bit LED mask
+            uint16_t expected_mask = map_step_to_leds(expected_num); // get expected 16-bit LED mask from step
             if (expected_mask == 0U) { // reject unmapped step number
                 ok = 0U; // mark step failed
-            } else { // wait for matching button press and release
-                ok = wait_for_button_match(expected_mask); // validate pressed button against expected mask
+            } else { // validate button press through state_machine against expected_mask
+                ok = wait_for_button_match(expected_mask); // compare detected LED mask with expected_mask
             }
         }
 
@@ -797,9 +798,9 @@ void register_sequence(void) { // validate player inputs, update score, and driv
     }
     
     show_success_screen(); // show "Bien hecho!" when full sequence is matched
-    streak  = streak + 1; // increment consecutive valid step streak
+    streak  = streak + 1; // increment consecutive valid round streak
     
-    if (streak == 5){ // reset streak after passing 5th consecutive step
+    if (streak == 5){ // reset streak after completing 5 rounds in a row
         turn_on_leds_s3(0b00000000); // clear shift register 3 LEDs
         streak = 0; // reset streak counter to zero
     }
@@ -819,10 +820,9 @@ void register_sequence(void) { // validate player inputs, update score, and driv
     else if (streak == 4){ // streak of 4
         turn_on_leds_s3(0b00001000); // turn on SR3 bit 3
     }
-    __delay_ms(500); // pause briefly before next round
 }
 
-void main(void) {
+void main(void) { // main program entry point
     char adc_num[8]; // buffer for formatted ADC string on LCD
     uint8_t ovf_count = 0U; // count Timer0 overflows for periodic pot checks
 
@@ -854,7 +854,7 @@ void main(void) {
             tmr0_ovf_flag = 0U; // clear overflow flag
             ovf_count++; // increment overflow counter
 
-            if (ovf_count >= 4U) { // check if ~52.4 ms interval elapsed
+            if (ovf_count >= 4U) { // check if overflow threshold reached
                 ovf_count = 0U; // reset overflow counter
                 check_pots(); // check for potentiometer movement
                 prev_adc_pot1 = adc_pot1; // update pot 1 previous value
@@ -870,7 +870,7 @@ void main(void) {
 
         if (adc_in != prev_adc_in) { // refresh LCD only when ADC input changes
             sprintf(adc_num, "%04u", (unsigned int)adc_in); // format 4-digit ADC value
-            Lcd_CmdWrite(FirstLine + 5); // Move cursor right after "ADC: ", 5 chars
+            Lcd_CmdWrite(FirstLine + 5); // move cursor right after "ADC: "
             Message_LCD((unsigned char *)adc_num); // write formatted ADC value to LCD
         }
 
