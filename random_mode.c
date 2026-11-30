@@ -525,6 +525,8 @@ void check_pots(void) {
 
 volatile uint8_t tick_5ms_flag = 0U; // flag that becomes 1 every 5ms of timer0
 volatile int tick_count = 0; // global variable tick counts
+volatile uint8_t tmr0_ovf_flag = 0U; // flag set when Timer0 overflows
+
 
 void init_timer0(void) {
     T0CONbits.TMR0ON = 0;    // Stop Timer0 during setup
@@ -548,7 +550,7 @@ void __interrupt() isr(void) {
     if (INTCONbits.TMR0IF) {
         INTCONbits.TMR0IF = 0; // clear the flag
         TMR0L = 0b00000000; // reset to zero
-        tick_5ms_flag = 1U; // flag 1, overflow
+        tmr0_ovf_flag = 1U; // flag 1, overflow
         tick_count  = tick_count + 1;
     }
 }
@@ -558,7 +560,6 @@ void __interrupt() isr(void) {
 
 uint8_t sequence[MAX_SEQ_LEN]; // array holding generated sequence step numbers
 uint8_t seq_len = 0U; // current length of the active sequence
-volatile uint8_t tmr0_ovf_flag = 0U; // flag set when Timer0 overflows
 uint16_t puntaje = 0U; // player score incremented on each valid input
 int streak = 0; // consecutive valid rounds tracked for SR3
 
