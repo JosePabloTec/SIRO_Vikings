@@ -525,6 +525,7 @@ void check_pots(void) {
 
 volatile uint8_t tick_5ms_flag = 0U; // flag that becomes 1 every 5ms of timer0
 volatile int tick_count = 0; // global variable tick counts
+volatile uint8_t pot_sampling_flag = 0U; // flag that becomes 1 every Timer1 overflow (pot sampling gap)
 
 void init_timer0(void) {
     T0CONbits.TMR0ON = 0;    // Stop Timer0 during setup
@@ -545,49 +546,72 @@ void init_timer0(void) {
 }
 
 void __interrupt() isr(void) {
+
+    if (PIR1bits.TMR1IF) {
+        PIR1bits.TMR1IF = 0;
+
+        TMR1H = 0xEC;
+        TMR1L = 0x78;
+
+        pot_sampling_flag = 1;
+    }
+
     if (INTCONbits.TMR0IF) {
-        INTCONbits.TMR0IF = 0; // clear the flag
-        TMR0L = 0b00000000; // reset to zero
-        tick_5ms_flag = 1U; // flag 1, overflow
-        tick_count  = tick_count + 1;
+        INTCONbits.TMR0IF = 0;
+        TMR0L = 0;
+
+        tick_5ms_flag = 1;
+        tick_count++;
     }
 }
 
-#define POT_CHANGE_DELTA 20 // minimum ADC change over Timer2 gap to set MovingPots bit
+#define POT_CHANGE_DELTA 20 // minimum ADC change over Timer1 gap to set MovingPots bit
 #define STREAK_GOAL_SR3 4 // streak steps needed for bonus points
 #define STREAK_BONUS_POINTS 3 // bonus points awarded on streak completion
 
-uint8_t MovingPots = 0b0000; // 0bABCD bits set to 1 when corresponding pot changes over Timer2 gap
+uint8_t MovingPots = 0b0000; // 0bABCD bits set to 1 when corresponding pot changes over Timer1 gap
 uint16_t score = 0U; // current player score
 int streak_count = 0; // consecutive completed steps on SR3
 
-void init_timer2(void) { // configure Timer2 to create sampling gap for pot movement detection
-    T2CON = 0b01001111; // postscaler 1:10, Timer2 ON, prescaler 1:16
-    PR2 = 249U; // period register for periodic Timer2 overflow
-    TMR2 = 0U; // start Timer2 count at zero
-    PIR1bits.TMR2IF = 0; // clear Timer2 overflow flag
+void init_timer1(void) {
+    T1CONbits.TMR1ON = 0;
+
+    T1CONbits.TMR1CS = 0;       // Internal clock (FOSC/4)
+    T1CONbits.T1CKPS = 0b11;    // Prescaler 1:8
+    T1CONbits.T1OSCEN = 0;
+
+    TMR1H = 0xEC;
+    TMR1L = 0x78;
+
+    PIR1bits.TMR1IF = 0;
+    PIE1bits.TMR1IE = 1;
+
+    INTCONbits.PEIE = 1;
+    INTCONbits.GIE = 1;
+
+    T1CONbits.TMR1ON = 1;
 }
 
-void update_moving_pots(void) { // update MovingPots = 0bABCD using Timer2 as time gap
-    if (PIR1bits.TMR2IF) { // check if Timer2 gap period elapsed
-        PIR1bits.TMR2IF = 0; // clear Timer2 overflow flag for next gap
+void update_moving_pots(void) { // update MovingPots = 0bABCD using Timer1 as time gap
+    if (pot_sampling_flag) { // check if Timer1 gap period elapsed
+        pot_sampling_flag = 0U; // clear Timer1 sampling flag for next gap
 
         uint8_t a = 0U; // bit A (pot 4)
         uint8_t b = 0U; // bit B (pot 3)
         uint8_t c = 0U; // bit C (pot 2)
         uint8_t d = 0U; // bit D (pot 1)
 
-        if (abs((int)adc_pot4 - (int)prev_adc_pot4) > POT_CHANGE_DELTA) a = 1U; // detect pot 4 change over Timer2 gap
-        if (abs((int)adc_pot3 - (int)prev_adc_pot3) > POT_CHANGE_DELTA) b = 1U; // detect pot 3 change over Timer2 gap
-        if (abs((int)adc_pot2 - (int)prev_adc_pot2) > POT_CHANGE_DELTA) c = 1U; // detect pot 2 change over Timer2 gap
-        if (abs((int)adc_pot1 - (int)prev_adc_pot1) > POT_CHANGE_DELTA) d = 1U; // detect pot 1 change over Timer2 gap
+        if (abs((int)adc_pot4 - (int)prev_adc_pot4) > POT_CHANGE_DELTA) a = 1U; // detect pot 4 change over Timer1 gap
+        if (abs((int)adc_pot3 - (int)prev_adc_pot3) > POT_CHANGE_DELTA) b = 1U; // detect pot 3 change over Timer1 gap
+        if (abs((int)adc_pot2 - (int)prev_adc_pot2) > POT_CHANGE_DELTA) c = 1U; // detect pot 2 change over Timer1 gap
+        if (abs((int)adc_pot1 - (int)prev_adc_pot1) > POT_CHANGE_DELTA) d = 1U; // detect pot 1 change over Timer1 gap
 
         MovingPots = (uint8_t)((a << 3) | (b << 2) | (c << 1) | d); // pack bits into 0bABCD
 
-        prev_adc_pot1 = adc_pot1; // store current pot 1 reading as previous for next Timer2 gap
-        prev_adc_pot2 = adc_pot2; // store current pot 2 reading as previous for next Timer2 gap
-        prev_adc_pot3 = adc_pot3; // store current pot 3 reading as previous for next Timer2 gap
-        prev_adc_pot4 = adc_pot4; // store current pot 4 reading as previous for next Timer2 gap
+        prev_adc_pot1 = adc_pot1; // store current pot 1 reading as previous for next Timer1 gap
+        prev_adc_pot2 = adc_pot2; // store current pot 2 reading as previous for next Timer1 gap
+        prev_adc_pot3 = adc_pot3; // store current pot 3 reading as previous for next Timer1 gap
+        prev_adc_pot4 = adc_pot4; // store current pot 4 reading as previous for next Timer1 gap
     }
 }
 
@@ -705,7 +729,7 @@ void run_follower_game(void) { // transition requires matching LED bit AND Movin
 
     while (1) { // main game loop
         read_in(); // read button ladder and potentiometers
-        update_moving_pots(); // update MovingPots = 0bABCD across Timer2 gap
+        update_moving_pots(); // update MovingPots = 0bABCD across Timer1 gap
 
         uint16_t target_btn_mask = get_button_mask(target_btn); // expected button LED bit in LEDS
 
@@ -742,7 +766,7 @@ void run_follower_game(void) { // transition requires matching LED bit AND Movin
                 }
             } else { // pot-to-button transition: require right button bit AND MovingPots bit
                 if (btn_matched && pot_moving) { // both right button LED bit and MovingPots bit active
-                    score++; // increment score
+                    score = score + 1; // increment score
                     uint8_t next_pot = (uint8_t)((generate_random_number() % 4) + 1); // choose next pot 1..4
                     if (next_pot == target_pot) {
                         next_pot = (uint8_t)((next_pot % 4) + 1); // avoid repeating same pot
@@ -766,7 +790,7 @@ void run_follower_game(void) { // transition requires matching LED bit AND Movin
             turn_on_leds_combined(LEDS); // output LEDs to SR1 and SR2
 
             if (btn_matched && pot_moving) { // both right button LED bit and MovingPots bit active
-                score++; // increment score
+                score = score + 1; // increment score
                 uint8_t next_btn = (uint8_t)((generate_random_number() % 12) + 1); // choose next button 1..12
                 if (next_btn == target_btn) {
                     next_btn = (uint8_t)((next_btn % 12) + 1); // avoid repeating same button
@@ -799,7 +823,7 @@ void main(void) { // initialize hardware and start game
     Init_LCD(); // configure LCD
     Init_ADC_Module(); // configure ADC
     init_timer0(); // configure Timer0
-    init_timer2(); // configure Timer2 for pot movement gap
+    init_timer1(); // configure Timer1 for pot movement gap
     state = STATE_IDLE; // set initial state
     LEDS = 0U; // clear LED mask
     turn_on_leds_combined(0U); // turn off SR1 and SR2 LEDs
