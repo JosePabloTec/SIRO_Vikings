@@ -486,37 +486,28 @@ uint16_t prob_b = 0U; // stores second operand of current math problem
 char prob_simbolo = '+'; // stores operator symbol ('+', '-', or 'X')
 uint16_t prob_resultado = 0U; // stores expected answer for current math problem
 
-uint16_t siguiente_aleatorio_16(uint16_t extra) { // generate random number
-    read_in(); // refresh ADC readings including adc_in
-    int r1 = generate_random_number(); // get pseudo-random number from 1 to 16 using TMR0L
-    int r2 = generate_random_number(); // get second pseudo-random number from 1 to 16
-    rand_mate = (uint16_t)(rand_mate + (uint16_t)r1 * 257u + (uint16_t)r2 * 37u + extra + adc_in); // update state with random numbers, extra, and adc_in
-    return rand_mate; // return updated 16-bit value
-}
-
 void generar_problema_mate(uint16_t ronda) { // generate '+', '-', or 'X' problem with result < 500
-    uint8_t op = (uint8_t)(siguiente_aleatorio_16(ronda * 17u) % 3u); // select operation 0 (+), 1 (-), or 2 (X)
+    (void)ronda; // no longer used, kept so the function call stays the same
+
+    uint8_t op = (uint8_t)(generate_random_number() % 3); // 0 (+), 1 (-), 2 (X)
 
     if (op == 2u) { // multiplication branch
         uint16_t a = 0; // first operand for multiplication
         uint16_t b = 0; // second operand for multiplication
         uint16_t res = 999u; // initialize product above 500 to start loop
-        uint16_t intento = 0u; // counts loop attempts
 
-        while (res >= 500u || res == 0u || a <= b) { // ensure positive product < 500 and a > b
-            intento = intento + 1u; // increment attempt counter
-            uint16_t r = siguiente_aleatorio_16(ronda * 31u + intento); // get pseudo-random value for attempt
-            a = (uint16_t)((r % 10u) + 1u); // set a between 1 and 10
-            b = (uint16_t)(((r / 16u) % 10u) + 1u); // set b between 1 and 10
+        while (res >= 100u || res == 0u || a <= b) { // ensure positive product < 500 and a > b
+            a = (uint16_t)generate_random_number(); // a between 1 and 16
+            b = (uint16_t)generate_random_number(); // b between 1 and 16
             if (a < b) { // swap a and b if a is smaller
                 uint16_t tmp = a; // save a temporarily
                 a = b; // set a to b
                 b = tmp; // set b to saved value
             }
             if (a == b) { // make sure a is greater than b
-                if (a < 10u) { // check if a can be incremented
+                if (a < 16u) { // check if a can be incremented
                     a = (uint16_t)(a + 1u); // increase a by 1
-                } else { // when a is already 10
+                } else { // when a is already 16
                     b = 1u; // set b to 1 so a > b
                 }
             }
@@ -531,13 +522,10 @@ void generar_problema_mate(uint16_t ronda) { // generate '+', '-', or 'X' proble
         uint16_t a = 0; // first addend
         uint16_t b = 0; // second addend
         uint16_t sum = 999u; // initialize sum above 500 to start loop
-        uint16_t intento = 0u; // counts loop attempts
 
         while (sum >= 500u) { // keep result below 500
-            intento = intento + 1u; // increment attempt counter
-            uint16_t r = siguiente_aleatorio_16(ronda * 53u + intento); // get pseudo-random value for attempt
-            a = (uint16_t)(r % 151u); // set a between 0 and 150
-            b = (uint16_t)((r / 32u) % 151u); // set b between 0 and 150
+            a = (uint16_t)generate_random_number(); // a between 1 and 16
+            b = (uint16_t)generate_random_number(); // b between 1 and 16
             sum = (uint16_t)(a + b); // compute sum of a and b
         }
 
@@ -548,13 +536,10 @@ void generar_problema_mate(uint16_t ronda) { // generate '+', '-', or 'X' proble
     } else { // subtraction branch
         uint16_t a = 0; // minuend
         uint16_t b = 0; // subtrahend
-        uint16_t intento = 0u; // counts loop attempts
 
         while (a <= b || (a - b) >= 500u) { // ensure positive result < 500
-            intento = intento + 1u; // increment attempt counter
-            uint16_t r = siguiente_aleatorio_16(ronda * 71u + intento); // get pseudo-random value for attempt
-            a = (uint16_t)(r % 151u); // set a between 0 and 150
-            b = (uint16_t)((r / 32u) % 151u); // set b between 0 and 150
+            a = (uint16_t)generate_random_number(); // a between 1 and 16
+            b = (uint16_t)generate_random_number(); // b between 1 and 16
         }
 
         prob_a = a; // store minuend
